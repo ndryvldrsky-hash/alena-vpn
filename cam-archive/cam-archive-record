@@ -10,7 +10,7 @@ set -eu
 CAM=$1; DIR=/var/lib/cam-archive/$CAM; FLAG=$DIR/.off
 mkdir -p "$DIR"
 # 2026-09-18: у axis_2100 субпотока нет (мост на Оптиплексе, 480x640 с потолком 400 кбит/с) — пишем основной поток;
-# imac_sub кодирует сам Мак (VideoToolbox), xps_sub — сам XPS (libx264 640x360 10 к/с), у остальных камер свои субпотоки.
+# imac_sub кодирует сам Мак (VideoToolbox), xps_sub собирает go2rtc Frigate на Кузнице, у остальных камер свои субпотоки.
 # Чтобы архив не душил телефонный канал, HA ставит его на паузу, когда туннель идёт через телефон
 # (cam-archive-pause, автоматизация cam_archive_vps_pause_on_phone).
 case "$CAM" in
