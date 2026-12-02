@@ -121,6 +121,22 @@ BRIDGE_CHANNELS = ("whatsapp", "telegram_friend", "secretary")
 # Режим cv (09.11.2026, решение хозяина): виджет на странице резюме kulagin.org/cv/ шлёт mode=cv — Алёна отвечает работодателям
 # и рекрутёрам как ассистентка Андрея Володарского, только по фактам из prompt_cv.md (собран из факты_для_анкет.md и резюме),
 # зарплату не называет, собирает контакт и вакансию. Сводка — тем же вебхуком с полем mode=cv (в HA: «[CV]», канал «Работа»).
+# Блок «услуги и акция из CRM» (02.12.2026, хозяин: «помощница на сайте должна знать об этом из CRM»): дом (акция_сайт.py, cron */5)
+# кладёт его в STATE/usluga_crm.md, когда в EspoCRM меняется услуга или номер по акции; чат перечитывает файл по mtime без перезапуска.
+USLUGA_FILE = os.path.join(STATE, "usluga_crm.md")
+_usluga = {"mtime": None, "text": ""}
+
+
+def _usluga_crm():
+    try:
+        m = os.path.getmtime(USLUGA_FILE)
+        if m != _usluga["mtime"]:
+            _usluga.update(mtime=m, text=open(USLUGA_FILE, encoding="utf-8").read().strip())
+    except OSError:
+        _usluga.update(mtime=None, text="")
+    return _usluga["text"]
+
+
 PROMPT_CV_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prompt_cv.md")
 PROMPT_CV = open(PROMPT_CV_FILE, encoding="utf-8").read() if os.path.exists(PROMPT_CV_FILE) else ""
 REFUSAL_CV = {
@@ -243,8 +259,10 @@ def _system(lang, channel="site", note=""):
                                      "Отвечай на том языке, на котором пишет посетитель; если он ещё ничего не написал "
                                      "по-человечески (например, только «привет»), — на языке страницы."},
         ]
-    return [
-        {"type": "text", "text": SYSTEM_PROMPT, "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+    blocks = [{"type": "text", "text": SYSTEM_PROMPT, "cache_control": {"type": "ephemeral", "ttl": "1h"}}]
+    if _usluga_crm():
+        blocks.append({"type": "text", "text": _usluga_crm(), "cache_control": {"type": "ephemeral", "ttl": "1h"}})
+    return blocks + [
         {"type": "text", "text": f"Язык интерфейса сайта у этого посетителя: {LANG_NAMES.get(lang, 'русский')}. "
                                  "Отвечай на том языке, на котором пишет посетитель; если он ещё ничего не написал "
                                  "по-человечески (например, только «привет»), — на языке интерфейса."},
