@@ -289,6 +289,32 @@ def _stream_reply(sess, send):
     return "".join(text), final.usage, final.stop_reason
 
 
+QWEN_KEY = os.environ.get("QWEN_API_KEY", "")
+QWEN_URL = os.environ.get("QWEN_ENDPOINT", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1").rstrip("/")
+QWEN_MODEL = os.environ.get("QWEN_MODEL", "qwen-plus-character")
+
+
+def _qwen_reply(sess):
+    """11.12.2026 (хозяин: «Давай подключай запасные модели»): Anthropic не ответил (кредиты API, ключ, сбой) — тот же
+    разговор уходит в Qwen (Alibaba Model Studio, бесплатная квота, Stop-on-Exhaust — денег не списывает). Ответ целиком."""
+    if not QWEN_KEY:
+        raise RuntimeError("нет QWEN_API_KEY")
+    msgs = [{"role": "system", "content": _system(sess["lang"], sess.get("channel", "site"), sess.get("note", ""))}]
+    for m in sess["messages"]:
+        c = m["content"]
+        if isinstance(c, list):
+            c = "".join(b.get("text", "") for b in c if isinstance(b, dict))
+        msgs.append({"role": m["role"], "content": c})
+    body = {"model": QWEN_MODEL, "messages": msgs, "max_tokens": min(MAX_TOKENS, 4000)}
+    req = urllib.request.Request(QWEN_URL + "/chat/completions", data=json.dumps(body).encode(),
+                                 headers={"Authorization": "Bearer " + QWEN_KEY, "Content-Type": "application/json"})
+    d = json.loads(urllib.request.urlopen(req, timeout=90).read())
+    text = (d["choices"][0]["message"]["content"] or "").strip()
+    if not text:
+        raise RuntimeError("пустой ответ Qwen")
+    return text
+
+
 DIALOGS = os.path.join(STATE, "dialogs")   # полный текст каждого законченного диалога (+ перевод), для вкладки «Чат на сайте»
 
 
@@ -748,12 +774,22 @@ class Handler(BaseHTTPRequestHandler):
                             "cache_read": usage.cache_read_input_tokens or 0, "cache_write": usage.cache_creation_input_tokens or 0},
                   "cost_usd": round(cost, 5)})
             self.wfile.write(("data: " + json.dumps({"done": True}) + "\n\n").encode())
-        except anthropic.RateLimitError:
-            self.wfile.write(("data: " + json.dumps({"error": BUSY_TEXT[lang]}, ensure_ascii=False) + "\n\n").encode())
-            _count("errors")
         except Exception as e:
             _count("errors")
             _log({"event": "error", "session": sid, "error": repr(e)})
+            try:   # 11.12.2026: запасная модель вместо «занято»
+                text = _qwen_reply(snapshot)
+                send(text)
+                with _lock:
+                    sess["messages"].append({"role": "assistant", "content": text})
+                    sess["last"] = time.time()
+                _count("messages", 0.0)
+                _log({"event": "turn", "session": sid, "mode": sess.get("channel", "site"), "lang": lang, "ip": iph, "user": msg,
+                      "assistant": text, "stop": "fallback", "model": QWEN_MODEL, "cost_usd": 0})
+                self.wfile.write(("data: " + json.dumps({"done": True}) + "\n\n").encode())
+                return
+            except Exception as e2:
+                _log({"event": "error", "session": sid, "error": "запас: " + repr(e2)[:300]})
             with _lock:   # реплика без ответа — убрать, чтобы история не начиналась с двух user подряд
                 if sess["messages"] and sess["messages"][-1]["role"] == "user":
                     sess["messages"].pop()
