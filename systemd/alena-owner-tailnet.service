@@ -5,6 +5,7 @@ After=network-online.target
 [Service]
 User=alenachat
 EnvironmentFile=/etc/alena-chat/env
+UnsetEnvironment=ANTHROPIC_API_KEY
 StateDirectory=alena-owner
 ExecStart=/usr/local/lib/alena-chat/venv/bin/python3 /usr/local/lib/alena-owner/app.py
 Restart=always

@@ -18,6 +18,8 @@ FILES=(
   "cam-archive/vps-status|/usr/local/sbin/vps-status|755"
   "cam-archive/vps-control|/usr/local/sbin/vps-control|755"
   "site/site-status|/usr/local/sbin/site-status|755"
+  "site/ron_twilio.py|/usr/local/lib/alena-chat/ron.py|644"
+  "systemd/ron-no-claude.conf|/etc/systemd/system/ron-twilio.service.d/ron-no-claude.conf|644"
   "site/alena_chat.py|/usr/local/lib/alena-chat/app.py|644"
   "site/alena_chat_prompt.md|/usr/local/lib/alena-chat/prompt.md|644"
   "site/alena_chat_prompt_wa.md|/usr/local/lib/alena-chat/prompt_wa.md|644"
@@ -77,7 +79,9 @@ deploy)
   [[ "$s" == *cam-archive-watchdog* ]] && $SSH "systemctl enable --now cam-archive-watchdog.timer >/dev/null 2>&1; systemctl restart cam-archive-watchdog.timer" && echo "перезапущен сторож записи"
   [[ "$s" == *iperf3-wg* ]] && $SSH "systemctl restart iperf3-wg" && echo "перезапущен iperf3"
   # чат с Алёной: код, промпт, окружение или юнит — перезапуск службы (открытые диалоги в памяти теряются, лог остаётся)
-  [[ "$s" == *alena-chat* ]] && $SSH "systemctl enable --now alena-chat >/dev/null 2>&1; systemctl restart alena-chat" && echo "перезапущен чат с Алёной"
+  [[ "$s" == *alena-chat/ron.py* || "$s" == *ron-twilio.service.d* || "$s" == */etc/alena-chat/env* ]] && $SSH "systemctl restart ron-twilio" && echo "перезапущен тренажёр Рон"
+  [[ "$s" == *alena-chat/app.py* || "$s" == *alena-chat/prompt* || "$s" == */etc/alena-chat/env* || "$s" == *alena-chat.service* ]] && $SSH "systemctl enable --now alena-chat >/dev/null 2>&1; systemctl restart alena-chat" && echo "перезапущен чат с Алёной"
+  [[ "$s" == *alena-owner* || "$s" == */etc/alena-chat/env* ]] && $SSH "systemctl restart alena-owner-tailnet" && echo "перезапущен запасной чат"
   # волонтёрская запись v.kulagin.org: код, окружение или юнит — перезапуск (заявки на диске, не теряются);
   # расписание читается при каждом запросе — перезапуск не нужен
   [[ "$s" == *volunteer-book/app.py* || "$s" == */etc/volunteer-book/env* || "$s" == *volunteer-book.service* ]] && $SSH "systemctl enable --now volunteer-book >/dev/null 2>&1; systemctl restart volunteer-book" && echo "перезапущена запись волонтёрских встреч"

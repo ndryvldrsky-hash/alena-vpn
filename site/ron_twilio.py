@@ -3,13 +3,13 @@
 
 Twilio звонит на A54 (twilio_звонок.py в аддоне HA, параметр Url) и берёт указания отсюда:
   POST /twilio/ron/<SECRET>/start   — первая реплика Рона + <Gather input="speech" he-IL>
-  POST /twilio/ron/<SECRET>/turn    — Twilio прислал SpeechResult (что ответил кандидат) → Claude в роли Рона пишет
+  POST /twilio/ron/<SECRET>/turn    — Twilio прислал SpeechResult (что ответил кандидат) → Gemma в роли Рона пишет
                                        следующую реплику по смыслу ответа → <Say> + снова <Gather>; в конце — <Hangup>
 Рон реагирует на ответы (просьба пользователя: «не тупо загонять фразы по порядку»). Разговор — по CallSid в памяти.
 SECRET — случайный кусок пути (ссылку знает только аддон); Twilio-подпись не проверяем, но путь не угадать.
 Слушает 127.0.0.1:8095; наружу — nginx location /twilio/ в конфиге kulagin.org.
 Исходник — репозиторий alena-vpn (site/ron_twilio.py); на VPS — /usr/local/lib/alena-chat/ron.py, служба ron-twilio,
-venv и ключ Anthropic — от alena-chat (/etc/alena-chat/env), секрет пути — RON_SECRET там же.
+модель на Кузнице через Tailscale, секрет пути RON_SECRET в окружении службы.
 """
 import json
 import os
@@ -20,28 +20,14 @@ import urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from xml.sax.saxutils import escape
 
-import anthropic
+import http.client
 
-MODEL = "claude-haiku-4-5"
+MODEL = "gemma3:4b"
 SECRET = os.environ.get("RON_SECRET", "")
 VOICE = "Google.he-IL-Standard-B"
 MAX_TURNS = 10
 calls = {}                       # CallSid → {"history": [...], "turns": n, "ts": время}
 lock = threading.Lock()
-client = anthropic.Anthropic()
-
-SYSTEM = """Ты — Рон, рекрутер израильской компании «Гатер Груп» (слаботочные системы: камеры, сигнализации, сети).
-Ты звонишь кандидату Андрею Володарскому, он откликнулся на вакансию техника слаботочных систем в Петах-Тикве.
-Это тренировочный звонок: кандидат учит иврит и тренирует собеседования, поэтому:
-- говори на простом разговорном иврите, 1–2 коротких предложения за раз, по одному вопросу;
-- РЕАГИРУЙ на ответ кандидата: уточни, если ответ неполный; похвали или удивись по смыслу; если не понял — переспроси;
-- если кандидат просит повторить или говорить медленнее — повтори проще;
-- типичные темы: опыт с камерами и сетями, права и машина, когда может начать, где живёт, ожидания по зарплате,
-  готовность к работе в поле и к сменам; порядок и выбор — по ходу разговора, не всё подряд;
-- ТОЛЬКО иврит, ни одного слова на арабском, английском или другом языке;
-- если ответ кандидата оборван или короткий — дай ему договорить: переспроси или уточни, не переходи к прощанию;
-- НЕ заканчивай разговор раньше, чем задашь хотя бы 5 разных вопросов по теме; после 5–7 вопросов вежливо заверши: скажешь, что пришлёшь сообщение с деталями собеседования, и попрощаешься.
-Верни ТОЛЬКО JSON: {"say": "реплика на иврите", "end": true|false} (end=true — это прощание, после него трубка кладётся)."""
 
 
 def twiml_say_gather(text, action, end=False):
@@ -54,27 +40,79 @@ def twiml_say_gather(text, action, end=False):
     return f"<Response><Pause length=\"1\"/>{gather}<Redirect method=\"POST\">{action}</Redirect></Response>"
 
 
+INTRO = "שלום אנדריי, מדבר רון מגטר גרופ. נוח לך לדבר עכשיו על המשרה בפתח תקווה?"
+BYE = "תודה רבה על השיחה. אשלח לך הודעה עם הפרטים על הריאיון. להתראות!"
+# Вопросы выбираются по смыслу ответа. Резерв с корректным мужским родом и без длинных пауз.
+TOPICS = {
+    "camera": ("מצלמ|התקנ", "איזה סוג של מצלמות התקנת בעצמך?"),
+    "network": ("רשת|תקשורת|כבל", "איך אתה בודק אם כבל רשת תקין?"),
+    "experience": ("ניסיון|עבד|טכנאי", "תוכל לתת לי דוגמה לתקלה שפתרת בעבודה?"),
+    "car": ("רישיון|רכב|אוטו", "האם תוכל להגיע ללקוחות גם מחוץ לעיר?"),
+    "shifts": ("שעות|משמר|בוקר|ערב", "האם תוכל לעבוד גם בשעות הערב?"),
+    "pay": ("שכר|משכור|כסף|שקל", "מה ציפיות השכר שלך לשעה?"),
+    "start": ("מתי|תחיל|שבוע", "מתי תוכל להתחיל לעבוד?"),
+    "first": ("", "איזה ניסיון יש לך בהתקנת מצלמות וברשתות תקשורת?"),
+    "drive": ("", "יש לך רישיון נהיגה ורכב?"),
+    "field": ("", "אתה מוכן לעבוד בשטח אצל לקוחות?"),
+}
+
+
+def followup(messages, turns):
+    last = messages[-1]["content"]
+    said = [json.loads(m["content"])["say"] for m in messages if m["role"]=="assistant"]
+    if turns > MAX_TURNS:
+        return BYE, True
+    if not last or re.search("לחזור|תחזור|שוב|לאט|לא שמעתי|לא הבנתי",last):
+        return "כמובן. " + said[-1].removeprefix("כמובן. ") if said else INTRO, False
+    remaining = {k:q for k,(_,q) in TOPICS.items() if not any(q in s for s in said)}
+    if not remaining or turns>=8:
+        return BYE, True
+    try:
+        return generate(messages,remaining), False
+    except Exception as e:
+        print("Кузница:", type(e).__name__, flush=True)
+        for key, (pattern, question) in TOPICS.items():
+            if key in remaining and pattern and re.search(pattern,last):
+                return question, False
+        return remaining.get("first",next(iter(remaining.values()))), False
+
+
+def generate(messages, remaining):
+    """Местная модель выбирает уточнение по смыслу реплик. Текст в телефонию берём из словаря."""
+    schema = {"type":"object","properties":{"question":{"type":"string","enum":list(remaining)}},
+              "required":["question"]}
+    instructions = ("Выбери самый уместный следующий вопрос на основании последнего ответа кандидата. "
+                    "При простом согласии в начале спроси об опыте (first). Не спрашивай о том, что уже сказано. "
+                    "Ключи и вопросы: " + json.dumps(remaining,ensure_ascii=False))
+    dialog = "\n".join(("Рон: "+json.loads(m["content"])["say"] if m["role"]=="assistant" else "Кандидат: "+m["content"])
+                      for m in messages)
+    data = {"model":MODEL, "stream":False, "format":schema,
+            "messages":[{"role":"system","content":instructions},{"role":"user","content":dialog}],
+            "options":{"temperature":0, "num_ctx":16384, "num_predict":45}}
+    conn = http.client.HTTPConnection("100.66.16.46",11434,timeout=7)
+    try:
+        conn.request("POST", "/api/chat", json.dumps(data,ensure_ascii=False).encode(), {"Content-Type":"application/json"})
+        response = conn.getresponse()
+        if response.status != 200:
+            raise RuntimeError("Кузница недоступна")
+        result = json.load(response)
+    finally:
+        conn.close()
+    if not result.get("done") or result.get("done_reason") != "stop":
+        raise ValueError("Ответ оборван")
+    return remaining[json.loads(result["message"]["content"])["question"]]
+
+
 def ron_reply(sid, heard):
     with lock:
         c = calls.setdefault(sid, {"history": [], "turns": 0, "ts": time.time()})
         c["turns"] += 1
         c["ts"] = time.time()
         if heard is not None:
-            c["history"].append({"role": "user", "content": heard.strip() or "(кандидат молчит или не расслышан)"})
-        msgs = list(c["history"]) or [{"role": "user", "content": "(звонок соединён, кандидат взял трубку и сказал «алло»)"}]
+            c["history"].append({"role":"user","content":heard.strip()[:1200]})
+        msgs = list(c["history"])
         turns = c["turns"]
-    if turns > MAX_TURNS:
-        msgs = msgs + [{"role": "user", "content": "(пора заканчивать разговор — попрощайся)"}]
-    try:
-        r = client.messages.create(model=MODEL, max_tokens=300, system=SYSTEM, messages=msgs)
-        t = r.content[0].text
-        d = json.loads(re.search(r"\{.*\}", t, re.S).group(0))
-        say, end = d.get("say", "").strip(), bool(d.get("end")) or turns > MAX_TURNS + 1
-        if end and turns < 6:                    # рано прощается — не даём (минимум 5 вопросов)
-            end = False
-    except Exception as e:
-        print("claude:", repr(e)[:200], flush=True)
-        say, end = "סליחה, יש בעיה בקו. אני אחזור אליך מאוחר יותר. להתראות!", True
+    say, end = (INTRO,False) if heard is None else followup(msgs,turns)
     with lock:
         calls[sid]["history"].append({"role": "assistant", "content": json.dumps({"say": say, "end": end}, ensure_ascii=False)})
     print(time.strftime("%H:%M:%S"), sid[-6:], "услышал:", heard, "| Рон:", say, "| end" if end else "", flush=True)
